@@ -1,6 +1,7 @@
 //! Core library for finding the fastest Cloudflare edge IPs.
 
 pub mod download;
+pub mod geo;
 pub mod http;
 pub mod ip;
 pub mod probe;
