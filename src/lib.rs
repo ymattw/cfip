@@ -10,7 +10,12 @@ pub mod probe;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+use rand::rngs::SmallRng;
+use rand::SeedableRng;
+use tokio::sync::watch;
 
 pub const CF_SPEED_HOST: &str = "speed.cloudflare.com";
 pub const CF_PROBE_PATH: &str = "/__down?bytes=0";
@@ -177,6 +182,159 @@ impl TrafficSummary {
         }
         summary
     }
+}
+
+/// Runs the end-to-end scan pipeline: optionally detect client geolocation for
+/// default colos, sample built-in Cloudflare CIDRs, run HTTPing probes, and
+/// optionally benchmark top-10 downloads.
+pub async fn run_scan(
+    config: &Config,
+    mut cancel: watch::Receiver<bool>,
+    progress: &mut output::ProgressPrinter,
+) -> Result<ScanOutput, String> {
+    let tls_config = http::build_tls_config()?;
+    let family = if config.ipv6 { "IPv6" } else { "IPv4" };
+
+    let mut effective_config = config.clone();
+    let resolved =
+        probe::resolve_concurrency(effective_config.concurrency, &tls_config);
+    effective_config.concurrency = Some(resolved.value);
+
+    let geo_detection = if effective_config.allowed_colos.is_none() {
+        progress.update("Detecting client location...", true);
+        let geo_res = tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_ok() && *cancel.borrow() {
+                    progress.finish();
+                    return Ok(ScanOutput::default());
+                }
+                geo::detect_client_geo(config.ipv6, Arc::clone(&tls_config))
+                    .await
+            }
+            res = geo::detect_client_geo(
+                config.ipv6,
+                Arc::clone(&tls_config),
+            ) => res,
+        };
+        match &geo_res {
+            Ok(client_geo) => {
+                effective_config.allowed_colos =
+                    Some(geo::colos_for_geo(client_geo));
+            }
+            Err(_) => {
+                effective_config.allowed_colos = Some(HashSet::new());
+            }
+        }
+        Some(geo_res)
+    } else {
+        None
+    };
+
+    let summary = output::format_scan_summary(
+        &effective_config,
+        &resolved,
+        geo_detection.as_ref(),
+    );
+    progress.log(&summary);
+
+    if *cancel.borrow() {
+        return Ok(ScanOutput {
+            summary,
+            rows: Vec::new(),
+        });
+    }
+
+    let cidrs = ip::cf_cidrs(config.ipv6);
+    let mut rng = SmallRng::from_entropy();
+    let ips = ip::sample_ips(&cidrs, TARGET_SAMPLES, &mut rng);
+
+    if config.verbosity >= 1 {
+        progress.log(&format!(
+            "Loaded {} built-in {family} CIDRs, sampled {} IPs",
+            cidrs.len(),
+            ips.len(),
+        ));
+    }
+
+    progress.update(&format!("Probing: 0/{} (matched: 0)", ips.len()), true);
+    let probes = probe::probe_all(
+        ips,
+        &effective_config,
+        Arc::clone(&tls_config),
+        cancel.clone(),
+        |st, log| {
+            if let Some((_, msg)) = log {
+                progress.log(&msg);
+            }
+            let force = st.done == st.total;
+            progress.update(
+                &format!(
+                    "Probing: {}/{} (matched: {})",
+                    st.done, st.total, st.matched
+                ),
+                force,
+            );
+        },
+    )
+    .await;
+    progress.finish();
+
+    if config.verbosity >= 1 {
+        progress
+            .log(&format!("Probing complete: {} matching IPs", probes.len()));
+    }
+
+    if !effective_config.download_test || probes.is_empty() || *cancel.borrow()
+    {
+        return Ok(ScanOutput {
+            summary,
+            rows: probes
+                .into_iter()
+                .map(|probe| ScanRow {
+                    probe,
+                    download: None,
+                })
+                .collect(),
+        });
+    }
+
+    let dl = download::run_downloads(
+        probes,
+        &effective_config,
+        tls_config,
+        cancel,
+        |st, log| {
+            if let Some((_, msg)) = log {
+                progress.log(&msg);
+            }
+            progress.update(
+                &format!(
+                    "Downloading: {}/{} ({})",
+                    st.current, st.total, st.ip
+                ),
+                true,
+            );
+        },
+    )
+    .await;
+    progress.finish();
+
+    if dl.failed > 0 {
+        let reason = dl
+            .first_error
+            .as_deref()
+            .unwrap_or("unknown download error");
+        progress.log(&format!(
+            "warning: {}/{} download tests failed ({reason})",
+            dl.failed, dl.attempted
+        ));
+    }
+
+    Ok(ScanOutput {
+        summary,
+        rows: dl.rows,
+    })
 }
 
 #[cfg(test)]
