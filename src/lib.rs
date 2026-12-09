@@ -4,6 +4,7 @@ pub mod download;
 pub mod geo;
 pub mod http;
 pub mod ip;
+pub mod output;
 pub mod probe;
 
 use std::collections::HashSet;
