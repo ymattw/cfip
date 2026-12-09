@@ -25,20 +25,35 @@ pub const MAX_REDIRECTS: usize = 5;
 const MAX_CONNECT_ADDRS: usize = 4;
 const MAX_ERR_LEN: usize = 160;
 
+#[cfg(not(target_arch = "x86"))]
+fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Use ring to keep static musl cross-compilation CMake-free.
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[cfg(target_arch = "x86")]
+fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Pure-Rust provider avoids iSH i686 x86-emulation bugs in ring's
+    // hand-written assembly; prefer ChaCha20-Poly1305 (pure integer ops).
+    let mut provider = rustls_rustcrypto::provider();
+    provider.cipher_suites.sort_by_key(|cs| {
+        cs.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+    });
+    Arc::new(provider)
+}
+
 /// Builds a single shared `rustls::ClientConfig` with bundled Mozilla root CAs.
 pub fn build_tls_config() -> Result<Arc<ClientConfig>, String> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    // Use ring to keep static musl cross-compilation CMake-free.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("failed to configure TLS versions: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cfg =
+        ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("failed to configure TLS versions: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }

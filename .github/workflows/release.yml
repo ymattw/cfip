@@ -20,7 +20,7 @@ jobs:
             asset: cfip-Linux-x86_64
           - target: aarch64-unknown-linux-musl
             asset: cfip-Linux-aarch64
-          - target: i686-unknown-linux-musl
+          - target: i586-unknown-linux-musl
             asset: cfip-Linux-i686
 
     steps:

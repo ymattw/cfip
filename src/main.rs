@@ -25,7 +25,7 @@ struct Cli {
     #[arg(short = '6', long = "ipv6")]
     ipv6: bool,
 
-    /// Max concurrent jobs (auto 25-100, max 100)
+    /// Max concurrent jobs (auto 4-100, max 100)
     #[arg(short = 'j', long = "jobs", value_name = "N")]
     jobs: Option<usize>,
 

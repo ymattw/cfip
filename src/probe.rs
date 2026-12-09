@@ -23,8 +23,10 @@ use crate::{
 
 pub const MEDIUM_CONCURRENCY: usize = 50;
 pub const LOW_CONCURRENCY: usize = 25;
+pub const MIN_AUTO_CONCURRENCY: usize = 4;
 const KX_FAST_THRESHOLD: Duration = Duration::from_micros(350);
 const KX_MEDIUM_THRESHOLD: Duration = Duration::from_micros(1_200);
+const KX_LOW_THRESHOLD: Duration = Duration::from_millis(10);
 const FD_HEADROOM: usize = 32;
 
 /// Outcome of resolving probe concurrency (either auto-tuned or explicit).
@@ -42,8 +44,10 @@ pub fn concurrency_for_kx_time(per_kx: Duration) -> usize {
         DEFAULT_CONCURRENCY
     } else if per_kx <= KX_MEDIUM_THRESHOLD {
         MEDIUM_CONCURRENCY
-    } else {
+    } else if per_kx <= KX_LOW_THRESHOLD {
         LOW_CONCURRENCY
+    } else {
+        MIN_AUTO_CONCURRENCY
     }
 }
 
@@ -535,6 +539,14 @@ mod tests {
         assert_eq!(
             concurrency_for_kx_time(Duration::from_micros(1_700)),
             LOW_CONCURRENCY
+        );
+        assert_eq!(
+            concurrency_for_kx_time(Duration::from_millis(10)),
+            LOW_CONCURRENCY
+        );
+        assert_eq!(
+            concurrency_for_kx_time(Duration::from_millis(79)),
+            MIN_AUTO_CONCURRENCY
         );
 
         assert_eq!(apply_fd_cap(100, None), 100);

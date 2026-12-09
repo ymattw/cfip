@@ -21,7 +21,7 @@ linux-aarch64:
 	cargo zigbuild --release --target aarch64-unknown-linux-musl
 
 linux-i686:
-	cargo zigbuild --release --target i686-unknown-linux-musl
+	cargo zigbuild --release --target i586-unknown-linux-musl
 
 clean:
 	cargo clean

@@ -1,0 +1,2 @@
+[target.i586-unknown-linux-musl]
+rustflags = ["--cfg", "aes_force_soft", "--cfg", "polyval_force_soft"]

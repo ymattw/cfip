@@ -14,7 +14,7 @@ Find the fastest Cloudflare edge IPs for your network.
   measured keep-alive requests on the same connection.
 - Automatic timeout scaling from `-m/--max-latency` (default 300 ms -> 1500 ms
   warm-up, 600 ms per keep-alive probe) and automatic concurrency tuning
-  (25–100) from local TLS crypto speed and process open-file limits.
+  (4–100) from local TLS crypto speed and process open-file limits.
 - Opt-in sequential HTTPS download benchmark (`-d/--download-test`) on the top
   10 lowest-latency IPs with both payload size (`--download-size`, default
   50 MB per IP -> 500 MB max total; larger sizes automatically chain <= 90 MiB
@@ -60,7 +60,7 @@ wget -qO- \
 | Flag                             | Default         | Description                                                 |
 |----------------------------------|-----------------|-------------------------------------------------------------|
 | `-6, --ipv6`                     | `false`         | Test against IPv6 addresses instead of IPv4                 |
-| `-j, --jobs <N>`                 | auto (25-100)   | Max concurrent jobs (capped at 100)                         |
+| `-j, --jobs <N>`                 | auto (4-100)    | Max concurrent jobs (capped at 100)                         |
 | `-p, --port <PORT>`              | `443`           | Target port                                                 |
 | `-c, --colos <CODES>`            | auto (client IP)| Comma-separated IATA colos (`all` disables filter)          |
 | `-m, --max-latency <MS>`         | `300`           | Max avg HTTPing latency in ms (derives timeouts)            |
