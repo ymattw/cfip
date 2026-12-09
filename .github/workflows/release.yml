@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: cfip-Linux-x86_64
+            use_zigbuild: true
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            asset: cfip-Linux-aarch64
+            use_zigbuild: true
+          - os: ubuntu-latest
+            target: i686-unknown-linux-musl
+            asset: cfip-Linux-i686
+            use_zigbuild: true
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: cfip-Darwin-arm64
+            use_zigbuild: false
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset: cfip-Darwin-x86_64
+            use_zigbuild: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Zig
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build (cargo-zigbuild)
+        if: matrix.use_zigbuild
+        run: cargo zigbuild --release --target ${{ matrix.target }}
+
+      - name: Build (cargo)
+        if: "!matrix.use_zigbuild"
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package gzipped binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          gzip -9 -n -c "target/${{ matrix.target }}/release/cfip" \
+            > "dist/${{ matrix.asset }}.gz"
+          ls -lh "dist/${{ matrix.asset }}.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum cfip-*.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes
+          fi
