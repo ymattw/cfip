@@ -2,6 +2,7 @@
 
 pub mod http;
 pub mod ip;
+pub mod probe;
 
 use std::collections::HashSet;
 use std::net::IpAddr;

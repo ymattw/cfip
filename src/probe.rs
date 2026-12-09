@@ -1,0 +1,443 @@
+//! Strict zero-loss HTTPing prober, bounded concurrent runner, filter & sort.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::stream::{self, StreamExt};
+use http_body_util::BodyExt;
+use hyper::Method;
+use rustls::ClientConfig;
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use crate::http::{
+    build_request, extract_cf_colo, is_valid_probe_status, measure_kx_time,
+    HttpsConn,
+};
+use crate::{
+    Config, ProbeResult, CF_PROBE_PATH, CF_SPEED_HOST, DEFAULT_CONCURRENCY,
+    MAX_CONCURRENCY, PROBE_SAMPLES,
+};
+
+pub const MEDIUM_CONCURRENCY: usize = 50;
+pub const LOW_CONCURRENCY: usize = 25;
+const KX_FAST_THRESHOLD: Duration = Duration::from_micros(350);
+const KX_MEDIUM_THRESHOLD: Duration = Duration::from_micros(1_200);
+const FD_HEADROOM: usize = 32;
+
+/// Outcome of resolving probe concurrency (either auto-tuned or explicit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedConcurrency {
+    pub value: usize,
+    pub auto_tuned: bool,
+    pub kx_time: Option<Duration>,
+    pub clamped_from: Option<usize>,
+}
+
+/// Selects default probe concurrency from single X25519 keygen duration.
+pub fn concurrency_for_kx_time(per_kx: Duration) -> usize {
+    if per_kx <= KX_FAST_THRESHOLD {
+        DEFAULT_CONCURRENCY
+    } else if per_kx <= KX_MEDIUM_THRESHOLD {
+        MEDIUM_CONCURRENCY
+    } else {
+        LOW_CONCURRENCY
+    }
+}
+
+/// Clamps concurrency below the process soft open-file limit (`RLIMIT_NOFILE`)
+/// minus `FD_HEADROOM` to avoid `EMFILE` errors on constrained environments.
+pub fn apply_fd_cap(concurrency: usize, soft_nofile: Option<usize>) -> usize {
+    let base = concurrency.clamp(1, MAX_CONCURRENCY);
+    match soft_nofile {
+        Some(limit) => base.min(limit.saturating_sub(FD_HEADROOM).max(1)),
+        None => base,
+    }
+}
+
+/// Queries the current process soft `RLIMIT_NOFILE` limit on Unix targets.
+#[cfg(unix)]
+pub fn soft_nofile_limit() -> Option<usize> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid mutable `libc::rlimit` struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        return None;
+    }
+    usize::try_from(limit.rlim_cur).ok()
+}
+
+#[cfg(not(unix))]
+pub fn soft_nofile_limit() -> Option<usize> {
+    None
+}
+
+/// Resolves effective probe concurrency: auto-tunes from TLS key-exchange
+/// speed when `requested` is `None`, and clamps to `RLIMIT_NOFILE` headroom.
+pub fn resolve_concurrency(
+    requested: Option<usize>,
+    tls_config: &ClientConfig,
+) -> ResolvedConcurrency {
+    let nofile = soft_nofile_limit();
+    match requested {
+        None => {
+            let kx_time = measure_kx_time(tls_config);
+            let tuned = kx_time
+                .map(concurrency_for_kx_time)
+                .unwrap_or(DEFAULT_CONCURRENCY);
+            let value = apply_fd_cap(tuned, nofile);
+            ResolvedConcurrency {
+                value,
+                auto_tuned: true,
+                kx_time,
+                clamped_from: (value < tuned).then_some(tuned),
+            }
+        }
+        Some(req) => {
+            let value = apply_fd_cap(req, nofile);
+            ResolvedConcurrency {
+                value,
+                auto_tuned: false,
+                kx_time: None,
+                clamped_from: (value < req).then_some(req),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeProgress {
+    pub done: usize,
+    pub matched: usize,
+    pub total: usize,
+}
+
+/// Probes a single Cloudflare IP with 1 warm-up `HEAD` (TLS + status +
+/// `cf-ray` colo check) followed by `PROBE_SAMPLES` (4) measured keep-alive
+/// `HEAD` requests on the same connection. Any error excludes the IP.
+pub async fn probe_ip(
+    ip: IpAddr,
+    config: &Config,
+    tls_config: Arc<ClientConfig>,
+) -> Result<ProbeResult, String> {
+    let warmup_timeout = config.warmup_timeout();
+    let probe_timeout = config.probe_timeout();
+
+    let (mut conn, colo) = timeout(warmup_timeout, async {
+        let mut conn =
+            HttpsConn::connect_ip(ip, config.port, CF_SPEED_HOST, tls_config)
+                .await?;
+
+        let (req, _) =
+            build_request(Method::HEAD, CF_SPEED_HOST, CF_PROBE_PATH, false)?;
+        let resp = conn.send(req).await?;
+        let status = resp.status();
+        if !is_valid_probe_status(status) {
+            return Err(format!("unexpected HTTP status {status}"));
+        }
+        let colo = extract_cf_colo(resp.headers())
+            .ok_or_else(|| "missing or invalid cf-ray header".to_string())?;
+        if !config.allows_colo(&colo) {
+            return Err(format!("colo {colo} filtered out"));
+        }
+
+        // Drain empty HEAD body so hyper marks the keep-alive connection idle.
+        let mut body = resp.into_body();
+        while body.frame().await.is_some() {}
+
+        Ok::<(HttpsConn, String), String>((conn, colo))
+    })
+    .await
+    .map_err(|_| {
+        format!("warm-up timed out after {}ms", warmup_timeout.as_millis())
+    })??;
+
+    let mut samples = [Duration::ZERO; PROBE_SAMPLES];
+    for (idx, slot) in samples.iter_mut().enumerate() {
+        let close = idx + 1 == PROBE_SAMPLES;
+        let (req, _) =
+            build_request(Method::HEAD, CF_SPEED_HOST, CF_PROBE_PATH, close)?;
+
+        let started = Instant::now();
+        let resp = timeout(probe_timeout, conn.send(req))
+            .await
+            .map_err(|_| {
+                format!(
+                    "probe {}/{PROBE_SAMPLES} timed out after {}ms",
+                    idx + 1,
+                    probe_timeout.as_millis()
+                )
+            })?
+            .map_err(|e| format!("probe {}/{PROBE_SAMPLES}: {e}", idx + 1))?;
+
+        let elapsed = started.elapsed();
+        let status = resp.status();
+        if !is_valid_probe_status(status) {
+            return Err(format!(
+                "probe {}/{PROBE_SAMPLES}: unexpected status {status}",
+                idx + 1
+            ));
+        }
+        *slot = elapsed;
+
+        if !close {
+            let mut body = resp.into_body();
+            while body.frame().await.is_some() {}
+        }
+    }
+
+    let (avg_latency, stddev_latency) = summarize_latencies(&samples)
+        .ok_or_else(|| "no probe latency samples collected".to_string())?;
+
+    Ok(ProbeResult {
+        ip,
+        avg_latency,
+        stddev_latency,
+        colo,
+    })
+}
+
+/// Runs concurrent HTTPing probes across `ips` bounded by `config.concurrency`.
+/// Cancels cleanly when `cancel` becomes `true`, returning results gathered so
+/// far filtered by `config.max_latency` and sorted ascending by `avg_latency`.
+pub async fn probe_all<F>(
+    ips: Vec<IpAddr>,
+    config: &Config,
+    tls_config: Arc<ClientConfig>,
+    mut cancel: watch::Receiver<bool>,
+    mut on_event: F,
+) -> Vec<ProbeResult>
+where
+    F: FnMut(ProbeProgress, Option<(u8, String)>),
+{
+    let total = ips.len();
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let verbosity = config.verbosity;
+    let max_latency = config.max_latency;
+
+    let mut stream = stream::iter(ips)
+        .map(|ip| {
+            let tls = Arc::clone(&tls_config);
+            async move { (ip, probe_ip(ip, config, tls).await) }
+        })
+        .buffer_unordered(config.effective_concurrency());
+
+    let mut results = Vec::new();
+    let mut done = 0usize;
+    let mut matched = 0usize;
+
+    loop {
+        if *cancel.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_ok() && *cancel.borrow() {
+                    break;
+                }
+            }
+            next = stream.next() => {
+                let Some((ip, outcome)) = next else {
+                    break;
+                };
+                done += 1;
+                let log = match outcome {
+                    Ok(res) if res.avg_latency <= max_latency => {
+                        matched += 1;
+                        let msg = if verbosity >= 3 {
+                            Some((
+                                3,
+                                format!(
+                                    "OK   {ip} avg={:.2}ms stddev={:.2}ms colo={}",
+                                    res.avg_latency.as_secs_f64() * 1000.0,
+                                    res.stddev_latency.as_secs_f64() * 1000.0,
+                                    res.colo
+                                ),
+                            ))
+                        } else {
+                            None
+                        };
+                        results.push(res);
+                        msg
+                    }
+                    Ok(res) => {
+                        if verbosity >= 2 {
+                            Some((
+                                2,
+                                format!(
+                                    "SKIP {ip} avg={:.2}ms > {}ms colo={}",
+                                    res.avg_latency.as_secs_f64() * 1000.0,
+                                    max_latency.as_millis(),
+                                    res.colo
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => {
+                        if verbosity >= 2 {
+                            Some((2, format!("FAIL {ip}: {err}")))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                on_event(ProbeProgress { done, matched, total }, log);
+            }
+        }
+    }
+
+    filter_and_sort(results, max_latency)
+}
+
+/// Computes `(avg, stddev)` (population standard deviation, matching `ping`)
+/// from a non-empty slice of latency durations.
+pub fn summarize_latencies(
+    samples: &[Duration],
+) -> Option<(Duration, Duration)> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sum = Duration::ZERO;
+    for &d in samples {
+        sum = sum.saturating_add(d);
+    }
+    let avg = sum / (samples.len() as u32);
+
+    let n = samples.len() as f64;
+    let mean_secs = samples.iter().map(Duration::as_secs_f64).sum::<f64>() / n;
+    let variance = samples
+        .iter()
+        .map(|d| {
+            let diff = d.as_secs_f64() - mean_secs;
+            diff * diff
+        })
+        .sum::<f64>()
+        / n;
+    let stddev = Duration::from_secs_f64(variance.sqrt());
+    Some((avg, stddev))
+}
+
+/// Filters results to `avg_latency <= max_latency` and sorts ascending by
+/// `avg_latency`, breaking ties by `stddev_latency` and then `ip`.
+pub fn filter_and_sort(
+    mut results: Vec<ProbeResult>,
+    max_latency: Duration,
+) -> Vec<ProbeResult> {
+    results.retain(|r| r.avg_latency <= max_latency);
+    results.sort_by(|a, b| {
+        a.avg_latency
+            .cmp(&b.avg_latency)
+            .then_with(|| a.stddev_latency.cmp(&b.stddev_latency))
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn summarize_latencies_computes_avg_and_stddev() {
+        let exact = [
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+        ];
+        let (avg, stddev) = summarize_latencies(&exact).unwrap();
+        assert_eq!(avg, Duration::from_millis(20));
+        assert_eq!(stddev, Duration::from_millis(10));
+
+        let steady = [Duration::from_millis(25); 4];
+        let (avg, stddev) = summarize_latencies(&steady).unwrap();
+        assert_eq!(avg, Duration::from_millis(25));
+        assert_eq!(stddev, Duration::ZERO);
+
+        let spread = [
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+        ];
+        let (avg, stddev) = summarize_latencies(&spread).unwrap();
+        assert_eq!(avg, Duration::from_millis(35));
+        let stddev_ms = stddev.as_secs_f64() * 1000.0;
+        assert!((stddev_ms - 125.0_f64.sqrt()).abs() < 1e-6);
+
+        assert!(summarize_latencies(&[]).is_none());
+    }
+
+    #[test]
+    fn filter_and_sort_excludes_slow_and_orders_by_avg_latency() {
+        let mk = |last, avg_ms, stddev_ms| ProbeResult {
+            ip: IpAddr::V4(Ipv4Addr::new(104, 16, 0, last)),
+            avg_latency: Duration::from_millis(avg_ms),
+            stddev_latency: Duration::from_millis(stddev_ms),
+            colo: "HKG".to_string(),
+        };
+        let input = vec![
+            mk(1, 300, 2),
+            mk(2, 80, 5),
+            mk(3, 40, 8),
+            mk(4, 40, 2),
+            mk(5, 270, 10),
+        ];
+        let out = filter_and_sort(input, Duration::from_millis(270));
+        let ips: Vec<IpAddr> = out.iter().map(|r| r.ip).collect();
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(104, 16, 0, 4)),
+                IpAddr::V4(Ipv4Addr::new(104, 16, 0, 3)),
+                IpAddr::V4(Ipv4Addr::new(104, 16, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(104, 16, 0, 5)),
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrency_scales_with_kx_speed_and_fd_limit() {
+        assert_eq!(
+            concurrency_for_kx_time(Duration::from_micros(190)),
+            DEFAULT_CONCURRENCY
+        );
+        assert_eq!(
+            concurrency_for_kx_time(Duration::from_micros(350)),
+            DEFAULT_CONCURRENCY
+        );
+        assert_eq!(
+            concurrency_for_kx_time(Duration::from_micros(690)),
+            MEDIUM_CONCURRENCY
+        );
+        assert_eq!(
+            concurrency_for_kx_time(Duration::from_micros(1_200)),
+            MEDIUM_CONCURRENCY
+        );
+        assert_eq!(
+            concurrency_for_kx_time(Duration::from_micros(1_700)),
+            LOW_CONCURRENCY
+        );
+
+        assert_eq!(apply_fd_cap(100, None), 100);
+        assert_eq!(apply_fd_cap(500, None), 100);
+        assert_eq!(apply_fd_cap(100, Some(1024)), 100);
+        assert_eq!(apply_fd_cap(100, Some(256)), 100);
+        assert_eq!(apply_fd_cap(500, Some(256)), 100);
+        assert_eq!(apply_fd_cap(100, Some(64)), 32);
+        assert_eq!(apply_fd_cap(100, Some(16)), 1);
+    }
+}
