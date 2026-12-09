@@ -31,13 +31,10 @@ Download the prebuilt binary for the current OS and architecture from GitHub
 Releases:
 
 ```sh
-curl -fsSL \
+wget -qO- \
   "https://github.com/ymattw/cfip/releases/latest/download/cfip-$(uname -s)-$(uname -m).gz" \
   | gzip -dc > cfip && chmod +x cfip
 ```
-
-On iSH (iOS), this automatically selects `cfip-Linux-i686.gz` (App Store) or
-`cfip-Linux-aarch64.gz` (TestFlight).
 
 ## Usage
 
