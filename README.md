@@ -12,7 +12,7 @@ Find the fastest Cloudflare edge IPs for your network.
 - Strict zero-loss HTTPing (`HEAD https://speed.cloudflare.com/__down?bytes=0`):
   1 warm-up request (TCP + TLS 1.3 + `cf-ray` colo check) followed by 4
   measured keep-alive requests on the same connection.
-- Automatic timeout scaling from `-m/--max-latency` (default 300 ms -> 1050 ms
+- Automatic timeout scaling from `-m/--max-latency` (default 300 ms -> 1500 ms
   warm-up, 600 ms per keep-alive probe) and automatic concurrency tuning
   (25–100) from local TLS crypto speed and process open-file limits.
 - Opt-in sequential HTTPS download benchmark (`-d/--download-test`) on the top

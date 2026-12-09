@@ -164,10 +164,12 @@ fn main() -> ExitCode {
         }
 
         if scan.rows.is_empty() {
-            eprintln!(
-                "No matching Cloudflare IPs found \
-                 (try -c/--colos all or a higher -m/--max-latency)."
-            );
+            if let Some(detail) = scan.probe_stats.format_breakdown() {
+                eprintln!("No matching Cloudflare IPs found ({detail}).");
+            } else {
+                eprintln!("No matching Cloudflare IPs found.");
+            }
+            eprintln!("Hint: try -c/--colos all or a higher -m/--max-latency.");
             return ExitCode::SUCCESS;
         }
 

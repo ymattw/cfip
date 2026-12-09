@@ -32,7 +32,8 @@ pub const DEFAULT_OUTPUT_PATH: &str = "results.txt";
 pub const TARGET_SAMPLES: usize = 400;
 pub const TOP_N: usize = 10;
 pub const PROBE_SAMPLES: usize = 4;
-pub const WARMUP_OVERHEAD_MS: u64 = 150;
+pub const WARMUP_OVERHEAD_MS: u64 = 300;
+pub const MIN_WARMUP_TIMEOUT_MS: u64 = 1500;
 pub const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -73,12 +74,13 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Warm-up timeout covers TCP + TLS 1.3 + first HEAD (~3 RTT) plus local
-    /// TLS handshake overhead.
+    /// Warm-up timeout covers TCP + TLS 1.3 + first HEAD (~3 RTT) plus TLS
+    /// handshake and jitter headroom, with a 1500ms floor.
     pub fn warmup_timeout(&self) -> Duration {
         self.max_latency
-            .saturating_mul(3)
+            .saturating_mul(4)
             .saturating_add(Duration::from_millis(WARMUP_OVERHEAD_MS))
+            .max(Duration::from_millis(MIN_WARMUP_TIMEOUT_MS))
     }
 
     /// Per-probe keep-alive HEAD timeout.
@@ -159,6 +161,7 @@ pub struct ScanRow {
 pub struct ScanOutput {
     pub summary: String,
     pub rows: Vec<ScanRow>,
+    pub probe_stats: probe::ProbeStats,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -241,7 +244,7 @@ pub async fn run_scan(
     if *cancel.borrow() {
         return Ok(ScanOutput {
             summary,
-            rows: Vec::new(),
+            ..Default::default()
         });
     }
 
@@ -258,7 +261,7 @@ pub async fn run_scan(
     }
 
     progress.update(&format!("Probing: 0/{} (matched: 0)", ips.len()), true);
-    let probes = probe::probe_all(
+    let probe_run = probe::probe_all(
         ips,
         &effective_config,
         Arc::clone(&tls_config),
@@ -280,6 +283,9 @@ pub async fn run_scan(
     .await;
     progress.finish();
 
+    let probes = probe_run.results;
+    let probe_stats = probe_run.stats;
+
     if config.verbosity >= 1 {
         progress
             .log(&format!("Probing complete: {} matching IPs", probes.len()));
@@ -296,6 +302,7 @@ pub async fn run_scan(
                     download: None,
                 })
                 .collect(),
+            probe_stats,
         });
     }
 
@@ -334,6 +341,7 @@ pub async fn run_scan(
     Ok(ScanOutput {
         summary,
         rows: dl.rows,
+        probe_stats,
     })
 }
 

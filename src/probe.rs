@@ -1,5 +1,6 @@
 //! Strict zero-loss HTTPing prober, bounded concurrent runner, filter & sort.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -118,6 +119,77 @@ pub struct ProbeProgress {
     pub total: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeError {
+    ColoFiltered(String),
+    Failed(String),
+}
+
+impl ProbeError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::ColoFiltered(colo) => format!("colo {colo} filtered out"),
+            Self::Failed(msg) => msg.clone(),
+        }
+    }
+}
+
+/// Counts of non-matching probe outcomes for zero-match diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeStats {
+    pub colo_filtered: usize,
+    pub latency_exceeded: usize,
+    pub failed: usize,
+    pub filtered_colos: HashMap<String, usize>,
+}
+
+impl ProbeStats {
+    /// Formats non-zero failure buckets (e.g.
+    /// `"184 filtered by colo: FRA, AMS; 216 failed/timed out"`).
+    pub fn format_breakdown(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.colo_filtered > 0 {
+            let mut top: Vec<(&str, usize)> = self
+                .filtered_colos
+                .iter()
+                .map(|(k, &v)| (k.as_str(), v))
+                .collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let colos: Vec<&str> =
+                top.into_iter().take(5).map(|(c, _)| c).collect();
+            if colos.is_empty() {
+                parts.push(format!("{} filtered by colo", self.colo_filtered));
+            } else {
+                parts.push(format!(
+                    "{} filtered by colo: {}",
+                    self.colo_filtered,
+                    colos.join(", ")
+                ));
+            }
+        }
+        if self.latency_exceeded > 0 {
+            parts.push(format!(
+                "{} exceeded max latency",
+                self.latency_exceeded
+            ));
+        }
+        if self.failed > 0 {
+            parts.push(format!("{} failed/timed out", self.failed));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeRunResult {
+    pub results: Vec<ProbeResult>,
+    pub stats: ProbeStats,
+}
+
 /// Probes a single Cloudflare IP with 1 warm-up `HEAD` (TLS + status +
 /// `cf-ray` colo check) followed by `PROBE_SAMPLES` (4) measured keep-alive
 /// `HEAD` requests on the same connection. Any error excludes the IP.
@@ -125,64 +197,78 @@ pub async fn probe_ip(
     ip: IpAddr,
     config: &Config,
     tls_config: Arc<ClientConfig>,
-) -> Result<ProbeResult, String> {
+) -> Result<ProbeResult, ProbeError> {
     let warmup_timeout = config.warmup_timeout();
     let probe_timeout = config.probe_timeout();
 
     let (mut conn, colo) = timeout(warmup_timeout, async {
         let mut conn =
             HttpsConn::connect_ip(ip, config.port, CF_SPEED_HOST, tls_config)
-                .await?;
+                .await
+                .map_err(ProbeError::Failed)?;
 
         let (req, _) =
-            build_request(Method::HEAD, CF_SPEED_HOST, CF_PROBE_PATH, false)?;
-        let resp = conn.send(req).await?;
+            build_request(Method::HEAD, CF_SPEED_HOST, CF_PROBE_PATH, false)
+                .map_err(ProbeError::Failed)?;
+        let resp = conn.send(req).await.map_err(ProbeError::Failed)?;
         let status = resp.status();
         if !is_valid_probe_status(status) {
-            return Err(format!("unexpected HTTP status {status}"));
+            return Err(ProbeError::Failed(format!(
+                "unexpected HTTP status {status}"
+            )));
         }
-        let colo = extract_cf_colo(resp.headers())
-            .ok_or_else(|| "missing or invalid cf-ray header".to_string())?;
+        let colo = extract_cf_colo(resp.headers()).ok_or_else(|| {
+            ProbeError::Failed("missing or invalid cf-ray header".to_string())
+        })?;
         if !config.allows_colo(&colo) {
-            return Err(format!("colo {colo} filtered out"));
+            return Err(ProbeError::ColoFiltered(colo));
         }
 
         // Drain empty HEAD body so hyper marks the keep-alive connection idle.
         let mut body = resp.into_body();
         while body.frame().await.is_some() {}
 
-        Ok::<(HttpsConn, String), String>((conn, colo))
+        Ok::<(HttpsConn, String), ProbeError>((conn, colo))
     })
     .await
     .map_err(|_| {
-        format!("warm-up timed out after {}ms", warmup_timeout.as_millis())
+        ProbeError::Failed(format!(
+            "warm-up timed out after {}ms",
+            warmup_timeout.as_millis()
+        ))
     })??;
 
     let mut samples = [Duration::ZERO; PROBE_SAMPLES];
     for (idx, slot) in samples.iter_mut().enumerate() {
         let close = idx + 1 == PROBE_SAMPLES;
         let (req, _) =
-            build_request(Method::HEAD, CF_SPEED_HOST, CF_PROBE_PATH, close)?;
+            build_request(Method::HEAD, CF_SPEED_HOST, CF_PROBE_PATH, close)
+                .map_err(ProbeError::Failed)?;
 
         let started = Instant::now();
         let resp = timeout(probe_timeout, conn.send(req))
             .await
             .map_err(|_| {
-                format!(
+                ProbeError::Failed(format!(
                     "probe {}/{PROBE_SAMPLES} timed out after {}ms",
                     idx + 1,
                     probe_timeout.as_millis()
-                )
+                ))
             })?
-            .map_err(|e| format!("probe {}/{PROBE_SAMPLES}: {e}", idx + 1))?;
+            .map_err(|e| {
+                ProbeError::Failed(format!(
+                    "probe {}/{PROBE_SAMPLES}: {e}",
+                    idx + 1
+                ))
+            })?;
 
         let elapsed = started.elapsed();
         let status = resp.status();
         if !is_valid_probe_status(status) {
-            return Err(format!(
+            return Err(ProbeError::Failed(format!(
                 "probe {}/{PROBE_SAMPLES}: unexpected status {status}",
                 idx + 1
-            ));
+            )));
         }
         *slot = elapsed;
 
@@ -193,7 +279,9 @@ pub async fn probe_ip(
     }
 
     let (avg_latency, stddev_latency) = summarize_latencies(&samples)
-        .ok_or_else(|| "no probe latency samples collected".to_string())?;
+        .ok_or_else(|| {
+            ProbeError::Failed("no probe latency samples collected".to_string())
+        })?;
 
     Ok(ProbeResult {
         ip,
@@ -212,13 +300,13 @@ pub async fn probe_all<F>(
     tls_config: Arc<ClientConfig>,
     mut cancel: watch::Receiver<bool>,
     mut on_event: F,
-) -> Vec<ProbeResult>
+) -> ProbeRunResult
 where
     F: FnMut(ProbeProgress, Option<(u8, String)>),
 {
     let total = ips.len();
     if total == 0 {
-        return Vec::new();
+        return ProbeRunResult::default();
     }
 
     let verbosity = config.verbosity;
@@ -232,6 +320,7 @@ where
         .buffer_unordered(config.effective_concurrency());
 
     let mut results = Vec::new();
+    let mut stats = ProbeStats::default();
     let mut done = 0usize;
     let mut matched = 0usize;
 
@@ -271,6 +360,7 @@ where
                         msg
                     }
                     Ok(res) => {
+                        stats.latency_exceeded += 1;
                         if verbosity >= 2 {
                             Some((
                                 2,
@@ -286,8 +376,20 @@ where
                         }
                     }
                     Err(err) => {
+                        match &err {
+                            ProbeError::ColoFiltered(colo) => {
+                                stats.colo_filtered += 1;
+                                *stats
+                                    .filtered_colos
+                                    .entry(colo.clone())
+                                    .or_insert(0) += 1;
+                            }
+                            ProbeError::Failed(_) => {
+                                stats.failed += 1;
+                            }
+                        }
                         if verbosity >= 2 {
-                            Some((2, format!("FAIL {ip}: {err}")))
+                            Some((2, format!("FAIL {ip}: {}", err.message())))
                         } else {
                             None
                         }
@@ -298,7 +400,10 @@ where
         }
     }
 
-    filter_and_sort(results, max_latency)
+    ProbeRunResult {
+        results: filter_and_sort(results, max_latency),
+        stats,
+    }
 }
 
 /// Computes `(avg, stddev)` (population standard deviation, matching `ping`)
@@ -439,5 +544,28 @@ mod tests {
         assert_eq!(apply_fd_cap(500, Some(256)), 100);
         assert_eq!(apply_fd_cap(100, Some(64)), 32);
         assert_eq!(apply_fd_cap(100, Some(16)), 1);
+    }
+
+    #[test]
+    fn probe_stats_formats_nonzero_buckets_and_top_colos() {
+        assert_eq!(ProbeStats::default().format_breakdown(), None);
+
+        let mut stats = ProbeStats {
+            colo_filtered: 120,
+            latency_exceeded: 30,
+            failed: 250,
+            filtered_colos: HashMap::new(),
+        };
+        stats.filtered_colos.insert("FRA".to_string(), 80);
+        stats.filtered_colos.insert("AMS".to_string(), 30);
+        stats.filtered_colos.insert("LHR".to_string(), 10);
+
+        assert_eq!(
+            stats.format_breakdown().as_deref(),
+            Some(
+                "120 filtered by colo: FRA, AMS, LHR; \
+                 30 exceeded max latency; 250 failed/timed out"
+            )
+        );
     }
 }
