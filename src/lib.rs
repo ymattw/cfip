@@ -1,5 +1,7 @@
 //! Core library for finding the fastest Cloudflare edge IPs.
 
+pub mod http;
+
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
