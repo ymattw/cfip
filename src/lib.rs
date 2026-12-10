@@ -21,19 +21,21 @@ pub const CF_SPEED_HOST: &str = "speed.cloudflare.com";
 pub const CF_PROBE_PATH: &str = "/__down?bytes=0";
 
 pub const DEFAULT_COLOS: &str = "HKG,NRT,KIX,SIN,ICN,TPE,KHH,SJC,LAX,SEA";
-pub const DEFAULT_CONCURRENCY: usize = 100;
+pub const DEFAULT_CONCURRENCY: usize = 50;
 pub const MAX_CONCURRENCY: usize = 100;
 pub const DEFAULT_PORT: u16 = 443;
 pub const DEFAULT_MAX_LATENCY_MS: u64 = 300;
-pub const DEFAULT_DOWNLOAD_SIZE_MB: u64 = 50;
-pub const DEFAULT_DOWNLOAD_DURATION_SECS: u64 = 10;
+pub const DEFAULT_DOWNLOAD_SIZE_MB: u64 = 30;
+pub const DEFAULT_DOWNLOAD_DURATION_SECS: u64 = 8;
 pub const DEFAULT_OUTPUT_PATH: &str = "results.txt";
 
-pub const TARGET_SAMPLES: usize = 400;
+pub const TARGET_SAMPLES: usize = 200;
 pub const TOP_N: usize = 10;
+pub const EMULATED_DOWNLOAD_TOP_N: usize = 5;
 pub const PROBE_SAMPLES: usize = 4;
 pub const WARMUP_OVERHEAD_MS: u64 = 300;
 pub const MIN_WARMUP_TIMEOUT_MS: u64 = 1500;
+pub const MAX_WARMUP_CPU_HEADROOM_MS: u64 = 2000;
 pub const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -47,7 +49,11 @@ pub struct Config {
     /// `Some(empty)` allows all colos (`--colos all`).
     pub allowed_colos: Option<HashSet<String>>,
     pub max_latency: Duration,
+    /// Extra warm-up budget added on emulated CPUs (`kx_time > 10ms`) to cover
+    /// slow single-handshake TLS crypto without relaxing keep-alive limits.
+    pub warmup_cpu_headroom: Duration,
     pub download_test: bool,
+    pub download_top_n: usize,
     pub download_size_bytes: u64,
     pub download_duration: Duration,
     pub output_path: PathBuf,
@@ -62,7 +68,9 @@ impl Default for Config {
             port: DEFAULT_PORT,
             allowed_colos: None,
             max_latency: Duration::from_millis(DEFAULT_MAX_LATENCY_MS),
+            warmup_cpu_headroom: Duration::ZERO,
             download_test: false,
+            download_top_n: TOP_N,
             download_size_bytes: DEFAULT_DOWNLOAD_SIZE_MB * BYTES_PER_MIB,
             download_duration: Duration::from_secs(
                 DEFAULT_DOWNLOAD_DURATION_SECS,
@@ -75,12 +83,14 @@ impl Default for Config {
 
 impl Config {
     /// Warm-up timeout covers TCP + TLS 1.3 + first HEAD (~3 RTT) plus TLS
-    /// handshake and jitter headroom, with a 1500ms floor.
+    /// handshake and jitter headroom, with a 1500ms floor and optional CPU
+    /// headroom on emulated devices.
     pub fn warmup_timeout(&self) -> Duration {
         self.max_latency
             .saturating_mul(4)
             .saturating_add(Duration::from_millis(WARMUP_OVERHEAD_MS))
             .max(Duration::from_millis(MIN_WARMUP_TIMEOUT_MS))
+            .saturating_add(self.warmup_cpu_headroom)
     }
 
     /// Per-probe keep-alive HEAD timeout.
@@ -162,6 +172,7 @@ pub struct ScanOutput {
     pub summary: String,
     pub rows: Vec<ScanRow>,
     pub probe_stats: probe::ProbeStats,
+    pub download_top_n: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -202,6 +213,8 @@ pub async fn run_scan(
     let resolved =
         probe::resolve_concurrency(effective_config.concurrency, &tls_config);
     effective_config.concurrency = Some(resolved.value);
+    effective_config.warmup_cpu_headroom = resolved.warmup_cpu_headroom;
+    effective_config.download_top_n = resolved.download_top_n;
 
     let geo_detection = if effective_config.allowed_colos.is_none() {
         progress.update("Detecting client location...", true);
@@ -250,7 +263,7 @@ pub async fn run_scan(
 
     let cidrs = ip::cf_cidrs(config.ipv6);
     let mut rng = SmallRng::from_entropy();
-    let ips = ip::sample_ips(&cidrs, TARGET_SAMPLES, &mut rng);
+    let ips = ip::sample_ips(&cidrs, resolved.samples, &mut rng);
 
     if config.verbosity >= 1 {
         progress.log(&format!(
@@ -303,6 +316,7 @@ pub async fn run_scan(
                 })
                 .collect(),
             probe_stats,
+            download_top_n: effective_config.download_top_n,
         });
     }
 
@@ -342,6 +356,7 @@ pub async fn run_scan(
         summary,
         rows: dl.rows,
         probe_stats,
+        download_top_n: effective_config.download_top_n,
     })
 }
 

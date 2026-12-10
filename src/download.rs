@@ -17,7 +17,6 @@ use crate::http::{
 };
 use crate::{
     Config, DownloadStats, ProbeResult, ScanRow, BYTES_PER_MIB, CF_SPEED_HOST,
-    TOP_N,
 };
 
 /// Cloudflare `speed.cloudflare.com/__down` rejects single requests with
@@ -302,8 +301,8 @@ async fn send_download_request(
     Err("too many redirects during download test".to_string())
 }
 
-/// Runs sequential download tests against the top `TOP_N` (10) lowest-latency
-/// IPs, keeping all surviving rows in ascending latency order.
+/// Runs sequential download tests against the top `config.download_top_n`
+/// lowest-latency IPs, keeping all surviving rows in ascending latency order.
 pub async fn run_downloads<F>(
     probes: Vec<ProbeResult>,
     config: &Config,
@@ -314,7 +313,7 @@ pub async fn run_downloads<F>(
 where
     F: FnMut(DownloadProgress, Option<(u8, String)>),
 {
-    let test_total = probes.len().min(TOP_N);
+    let test_total = probes.len().min(config.download_top_n);
     let mut rows: Vec<ScanRow> = probes
         .into_iter()
         .map(|probe| ScanRow {

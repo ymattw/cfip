@@ -85,7 +85,11 @@ pub fn format_scan_summary(
 ) -> String {
     let mut out = String::new();
     let family = if config.ipv6 { "IPv6" } else { "IPv4" };
-    let _ = writeln!(out, "{:<12}  {family}, port {}", "Target:", config.port);
+    let _ = writeln!(
+        out,
+        "{:<12}  {family}, port {} ({} IPs)",
+        "Target:", config.port, concurrency.samples
+    );
     let _ = writeln!(
         out,
         "{:<12}  {}",
@@ -129,8 +133,9 @@ pub fn format_scan_summary(
         };
         let _ = writeln!(
             out,
-            "{:<12}  on ({size}, {}s per IP)",
+            "{:<12}  on (top {}, {size}, {}s per IP)",
             "Download:",
+            concurrency.download_top_n,
             config.download_duration.as_secs(),
         );
     } else {

@@ -25,7 +25,7 @@ struct Cli {
     #[arg(short = '6', long = "ipv6")]
     ipv6: bool,
 
-    /// Max concurrent jobs (auto 4-100, max 100)
+    /// Max concurrent jobs (auto 4-50, max 100)
     #[arg(short = 'j', long = "jobs", value_name = "N")]
     jobs: Option<usize>,
 
@@ -55,7 +55,7 @@ struct Cli {
     )]
     max_latency: u64,
 
-    /// Run download test on top 10 lowest-latency IPs
+    /// Run download test on top 5-10 lowest-latency IPs
     #[arg(short = 'd', long = "download-test")]
     download_test: bool,
 
@@ -103,7 +103,9 @@ impl Cli {
             port: self.port,
             allowed_colos: self.colos.as_deref().map(parse_colos),
             max_latency: Duration::from_millis(self.max_latency),
+            warmup_cpu_headroom: Duration::ZERO,
             download_test: self.download_test,
+            download_top_n: TOP_N,
             download_size_bytes: self
                 .download_size
                 .saturating_mul(BYTES_PER_MIB),
@@ -116,7 +118,11 @@ impl Cli {
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
-    Builder::new_current_thread()
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .build()
         .map_err(|e| format!("failed to start async runtime: {e}"))
@@ -179,7 +185,12 @@ fn main() -> ExitCode {
             None
         };
 
-        let top_rows = &scan.rows[..scan.rows.len().min(TOP_N)];
+        let display_limit = if config.download_test {
+            scan.download_top_n
+        } else {
+            TOP_N
+        };
+        let top_rows = &scan.rows[..scan.rows.len().min(display_limit)];
         print!("{}", format_table(top_rows, config.download_test, traffic));
 
         if let Err(err) = append_results(

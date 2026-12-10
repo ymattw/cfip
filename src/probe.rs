@@ -18,21 +18,26 @@ use crate::http::{
 };
 use crate::{
     Config, ProbeResult, CF_PROBE_PATH, CF_SPEED_HOST, DEFAULT_CONCURRENCY,
-    MAX_CONCURRENCY, PROBE_SAMPLES,
+    EMULATED_DOWNLOAD_TOP_N, MAX_CONCURRENCY, MAX_WARMUP_CPU_HEADROOM_MS,
+    PROBE_SAMPLES, TARGET_SAMPLES, TOP_N,
 };
 
-pub const MEDIUM_CONCURRENCY: usize = 50;
-pub const LOW_CONCURRENCY: usize = 25;
-pub const MIN_AUTO_CONCURRENCY: usize = 4;
-const KX_FAST_THRESHOLD: Duration = Duration::from_micros(350);
-const KX_MEDIUM_THRESHOLD: Duration = Duration::from_micros(1_200);
-const KX_LOW_THRESHOLD: Duration = Duration::from_millis(10);
+pub const SLOW_CONCURRENCY: usize = 25;
+pub const EMULATED_CONCURRENCY: usize = 4;
+pub const SLOW_SAMPLES: usize = 150;
+pub const EMULATED_SAMPLES: usize = 80;
+const KX_FAST_THRESHOLD: Duration = Duration::from_micros(1_500);
+const KX_SLOW_THRESHOLD: Duration = Duration::from_millis(10);
 const FD_HEADROOM: usize = 32;
 
-/// Outcome of resolving probe concurrency (either auto-tuned or explicit).
+/// Outcome of resolving probe concurrency, sample count, and warm-up CPU
+/// headroom from local TLS key-exchange speed and open-file limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedConcurrency {
     pub value: usize,
+    pub samples: usize,
+    pub download_top_n: usize,
+    pub warmup_cpu_headroom: Duration,
     pub auto_tuned: bool,
     pub kx_time: Option<Duration>,
     pub clamped_from: Option<usize>,
@@ -42,12 +47,42 @@ pub struct ResolvedConcurrency {
 pub fn concurrency_for_kx_time(per_kx: Duration) -> usize {
     if per_kx <= KX_FAST_THRESHOLD {
         DEFAULT_CONCURRENCY
-    } else if per_kx <= KX_MEDIUM_THRESHOLD {
-        MEDIUM_CONCURRENCY
-    } else if per_kx <= KX_LOW_THRESHOLD {
-        LOW_CONCURRENCY
+    } else if per_kx <= KX_SLOW_THRESHOLD {
+        SLOW_CONCURRENCY
     } else {
-        MIN_AUTO_CONCURRENCY
+        EMULATED_CONCURRENCY
+    }
+}
+
+/// Selects candidate IP sample count from single X25519 keygen duration.
+pub fn samples_for_kx_time(per_kx: Duration) -> usize {
+    if per_kx <= KX_FAST_THRESHOLD {
+        TARGET_SAMPLES
+    } else if per_kx <= KX_SLOW_THRESHOLD {
+        SLOW_SAMPLES
+    } else {
+        EMULATED_SAMPLES
+    }
+}
+
+/// Selects how many lowest-latency IPs `-d` benchmarks (10 native, 5 emulated).
+pub fn download_top_n_for_kx_time(per_kx: Duration) -> usize {
+    if per_kx <= KX_SLOW_THRESHOLD {
+        TOP_N
+    } else {
+        EMULATED_DOWNLOAD_TOP_N
+    }
+}
+
+/// Computes extra warm-up timeout headroom for slow emulated CPUs
+/// (`kx_time > 10ms`) so one-time TLS 1.3 CPU cost does not trip warm-up.
+pub fn warmup_headroom_for_kx_time(per_kx: Duration) -> Duration {
+    if per_kx <= KX_SLOW_THRESHOLD {
+        Duration::ZERO
+    } else {
+        per_kx
+            .saturating_mul(8)
+            .min(Duration::from_millis(MAX_WARMUP_CPU_HEADROOM_MS))
     }
 }
 
@@ -83,22 +118,32 @@ pub fn soft_nofile_limit() -> Option<usize> {
     None
 }
 
-/// Resolves effective probe concurrency: auto-tunes from TLS key-exchange
-/// speed when `requested` is `None`, and clamps to `RLIMIT_NOFILE` headroom.
+/// Resolves effective probe concurrency, sample count, and warm-up CPU
+/// headroom from local TLS key-exchange speed and `RLIMIT_NOFILE`.
 pub fn resolve_concurrency(
     requested: Option<usize>,
     tls_config: &ClientConfig,
 ) -> ResolvedConcurrency {
     let nofile = soft_nofile_limit();
+    let kx_time = measure_kx_time(tls_config);
+    let samples = kx_time.map(samples_for_kx_time).unwrap_or(TARGET_SAMPLES);
+    let download_top_n =
+        kx_time.map(download_top_n_for_kx_time).unwrap_or(TOP_N);
+    let warmup_cpu_headroom = kx_time
+        .map(warmup_headroom_for_kx_time)
+        .unwrap_or(Duration::ZERO);
+
     match requested {
         None => {
-            let kx_time = measure_kx_time(tls_config);
             let tuned = kx_time
                 .map(concurrency_for_kx_time)
                 .unwrap_or(DEFAULT_CONCURRENCY);
             let value = apply_fd_cap(tuned, nofile);
             ResolvedConcurrency {
                 value,
+                samples,
+                download_top_n,
+                warmup_cpu_headroom,
                 auto_tuned: true,
                 kx_time,
                 clamped_from: (value < tuned).then_some(tuned),
@@ -108,8 +153,11 @@ pub fn resolve_concurrency(
             let value = apply_fd_cap(req, nofile);
             ResolvedConcurrency {
                 value,
+                samples,
+                download_top_n,
+                warmup_cpu_headroom,
                 auto_tuned: false,
-                kx_time: None,
+                kx_time,
                 clamped_from: (value < req).then_some(req),
             }
         }
@@ -525,28 +573,56 @@ mod tests {
             DEFAULT_CONCURRENCY
         );
         assert_eq!(
-            concurrency_for_kx_time(Duration::from_micros(350)),
+            concurrency_for_kx_time(Duration::from_micros(690)),
             DEFAULT_CONCURRENCY
         );
         assert_eq!(
-            concurrency_for_kx_time(Duration::from_micros(690)),
-            MEDIUM_CONCURRENCY
-        );
-        assert_eq!(
-            concurrency_for_kx_time(Duration::from_micros(1_200)),
-            MEDIUM_CONCURRENCY
+            concurrency_for_kx_time(Duration::from_micros(1_500)),
+            DEFAULT_CONCURRENCY
         );
         assert_eq!(
             concurrency_for_kx_time(Duration::from_micros(1_700)),
-            LOW_CONCURRENCY
+            SLOW_CONCURRENCY
         );
         assert_eq!(
             concurrency_for_kx_time(Duration::from_millis(10)),
-            LOW_CONCURRENCY
+            SLOW_CONCURRENCY
         );
         assert_eq!(
             concurrency_for_kx_time(Duration::from_millis(79)),
-            MIN_AUTO_CONCURRENCY
+            EMULATED_CONCURRENCY
+        );
+
+        assert_eq!(
+            samples_for_kx_time(Duration::from_micros(1_500)),
+            TARGET_SAMPLES
+        );
+        assert_eq!(samples_for_kx_time(Duration::from_millis(2)), SLOW_SAMPLES);
+        assert_eq!(
+            samples_for_kx_time(Duration::from_millis(79)),
+            EMULATED_SAMPLES
+        );
+
+        assert_eq!(
+            download_top_n_for_kx_time(Duration::from_millis(10)),
+            TOP_N
+        );
+        assert_eq!(
+            download_top_n_for_kx_time(Duration::from_millis(79)),
+            EMULATED_DOWNLOAD_TOP_N
+        );
+
+        assert_eq!(
+            warmup_headroom_for_kx_time(Duration::from_millis(10)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            warmup_headroom_for_kx_time(Duration::from_millis(79)),
+            Duration::from_millis(632)
+        );
+        assert_eq!(
+            warmup_headroom_for_kx_time(Duration::from_millis(400)),
+            Duration::from_millis(MAX_WARMUP_CPU_HEADROOM_MS)
         );
 
         assert_eq!(apply_fd_cap(100, None), 100);
